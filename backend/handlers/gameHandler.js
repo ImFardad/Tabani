@@ -13,7 +13,6 @@ const generateId = () => Date.now().toString(36) + Math.random().toString(36).su
 const SIGNAL_TYPES = new Set(['wink', 'whisper', 'point']);
 const DUEL_CHOICES = new Set(['partner', 'thief', 'content']);
 const MAX_FOCUS_TARGETS = 3;
-const GOLD_CARD_VALUES = [3, 4, 5];
 const GOLD_CARD_COUNT = 54;
 const CENTER_GOLD_TARGET = 4;
 const WIN_SCORE_THRESHOLD = 40;
@@ -26,10 +25,16 @@ const SIGNAL_LABELS = {
 const uniqueIds = (ids = []) => [...new Set(ids.filter(Boolean))];
 const getAlivePlayers = (room) => room.players.filter((p) => p.isAlive);
 const getPlayerById = (room, id) => room.players.find((p) => p.id === id);
+const drawGoldValue = () => {
+  const roll = Math.random();
+  if (roll < 0.5) return 3;
+  if (roll < 0.8) return 4;
+  return 5;
+};
 const createGoldDeck = () => shuffleArray(
   Array.from({ length: GOLD_CARD_COUNT }, (_, index) => ({
     id: `gold_${Date.now().toString(36)}_${index}_${Math.random().toString(36).slice(2, 8)}`,
-    value: GOLD_CARD_VALUES[index % GOLD_CARD_VALUES.length]
+    value: drawGoldValue()
   }))
 );
 const markDead = (room, player, message, logType = 'log-danger') => {
@@ -598,15 +603,6 @@ export default (io, socket, rooms) => {
       logType: 'log-system'
     });
 
-    const payoutMap = {
-      thief: { thief: 4, partner: 0, content: 3 },
-      partner: { thief: 0, partner: 2, content: 3 },
-      content: { thief: 1, partner: 1, content: 1 }
-    };
-
-    const aPayout = payoutMap[aChoice]?.[bChoice] ?? 0;
-    const bPayout = payoutMap[bChoice]?.[aChoice] ?? 0;
-
     if (aChoice === 'thief' && bChoice === 'thief') {
       room.rawLogs.push({
         id: generateId(),
@@ -616,6 +612,20 @@ export default (io, socket, rooms) => {
       startNewRound(roomId);
       return;
     }
+
+    const resolveDuelPayouts = (choiceA, choiceB) => {
+      if (choiceA === 'thief' && choiceB === 'partner') return [4, 0];
+      if (choiceA === 'partner' && choiceB === 'thief') return [0, 4];
+      if (choiceA === 'thief' && choiceB === 'content') return [3, 1];
+      if (choiceA === 'content' && choiceB === 'thief') return [1, 3];
+      if (choiceA === 'partner' && choiceB === 'partner') return [2, 2];
+      if (choiceA === 'partner' && choiceB === 'content') return [3, 1];
+      if (choiceA === 'content' && choiceB === 'partner') return [1, 3];
+      if (choiceA === 'content' && choiceB === 'content') return [1, 1];
+      return [0, 0];
+    };
+
+    const [aPayout, bPayout] = resolveDuelPayouts(aChoice, bChoice);
 
     settleCenterGoldForDuel(room, a, aPayout, `duel ${aChoice} vs ${bChoice}`);
     settleCenterGoldForDuel(room, b, bPayout, `duel ${bChoice} vs ${aChoice}`);
