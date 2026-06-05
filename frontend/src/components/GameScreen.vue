@@ -1,5 +1,12 @@
 <template>
   <div class="game-board" :class="{ 'ghost-spectator': !me?.isAlive }">
+    <AbilitySelection 
+      v-if="roomData.phase === 'ability_selection' && me?.isAlive && !me.abilitySelectionSubmitted" 
+      :roomData="roomData" 
+      :playerId="playerId" 
+      :allCharacters="allCharacters" 
+      @submit="submitAbilityChoice" 
+    />
     
     <div class="board-header">
       <div class="meta-round">Round {{ roomData.currentRound }}</div>
@@ -99,7 +106,7 @@
           <span v-if="!me?.isAlive" class="uncensored-banner"><TriangleAlert :size="12" class="icon-inline" />ALL CHANNELS UNLOCKED FOR GHOSTS</span>
         </div>
 
-        <div class="logs-container" ref="logsContainer">
+        <div class="logs-container" ref="logsContainer" @scroll="handleLogsScroll">
           <p
             v-for="log in roomData.logs"
             :key="log.id || Math.random()"
@@ -149,6 +156,9 @@
           <div class="duel-selection-hint">
             Current selection: <strong>{{ duelChoiceDraft ? duelChoiceDraft.toUpperCase() : 'NONE' }}</strong>
           </div>
+          <div v-if="me?.character === 'professor' && roomData.activeAbilities['professor'] && opponentChoice" class="duel-selection-hint opponent-hint">
+            The Plan activated: Opponent is currently selecting <strong>{{ opponentChoice.toUpperCase() }}</strong>
+          </div>
         </div>
         <div class="action-footer-area" v-else-if="roomData.phase === 'ambush_resolution'">
           <div class="focus-counter">
@@ -175,7 +185,7 @@
         <p class="game-over-message">{{ roomData.gameOverMessage || 'The match has ended.' }}</p>
         <p v-if="roomData.gameOverWinnerName" class="game-over-winner">
           Winner: <strong>{{ roomData.gameOverWinnerName }}</strong>
-          <span v-if="roomData.gameOverWinnerScore !== null">({{ roomData.gameOverWinnerScore }} gold)</span>
+          <span v-if="roomData.gameOverWinnerId === playerId && roomData.gameOverWinnerScore !== null">({{ roomData.gameOverWinnerScore }} gold)</span>
         </p>
         <p class="game-over-countdown">Returning to lobby in {{ roomData.timer }}s</p>
       </div>
@@ -184,7 +194,8 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import AbilitySelection from './AbilitySelection.vue';
 import {
   ArrowRight,
   Circle,
@@ -217,12 +228,47 @@ const props = defineProps(['roomData', 'playerId', 'allCharacters', 'socket']);
 const actionTargetId = ref(null);
 const tempFocusTargets = ref([]);
 const logsContainer = ref(null);
+const userIsScrolling = ref(false);
+let scrollTimeout = null;
+
+const handleLogsScroll = () => {
+  if (!logsContainer.value) return;
+
+  if (scrollTimeout) clearTimeout(scrollTimeout);
+
+  const threshold = 30; // px
+  const isAtBottom = logsContainer.value.scrollHeight - logsContainer.value.scrollTop - logsContainer.value.clientHeight < threshold;
+
+  if (!isAtBottom) {
+    // Manually scrolled up to read. Suspends auto-scroll indefinitely.
+    userIsScrolling.value = true;
+  } else {
+    // Near the bottom. Lock back to auto-scroll after a short delay of inactivity.
+    const isAtBottomStrict = logsContainer.value.scrollHeight - logsContainer.value.scrollTop - logsContainer.value.clientHeight < 10;
+    if (isAtBottomStrict) {
+      userIsScrolling.value = false;
+    } else {
+      userIsScrolling.value = true;
+      scrollTimeout = setTimeout(() => {
+        userIsScrolling.value = false;
+        scrollToBottom();
+      }, 2000);
+    }
+  }
+};
+
+const scrollToBottom = () => {
+  if (logsContainer.value && !userIsScrolling.value) {
+    logsContainer.value.scrollTop = logsContainer.value.scrollHeight;
+  }
+};
 
 const whisperTargetId = ref(null);
 const whisperText = ref('');
 const pendingPointActorId = ref(null);
 const hoveredPlayerId = ref(null);
 const duelChoiceDraft = ref(null);
+const opponentChoice = ref(null);
 
 const activeReveals = ref({});
 const signalIconMap = {
@@ -255,7 +301,24 @@ watch(() => props.roomData.phase, () => {
   whisperTargetId.value = null;
   pendingPointActorId.value = null;
   if (props.roomData.phase === 'vision_focus') tempFocusTargets.value = [];
-  if (props.roomData.phase !== 'duel') duelChoiceDraft.value = null;
+  if (props.roomData.phase !== 'duel') {
+    duelChoiceDraft.value = null;
+    opponentChoice.value = null;
+  }
+});
+
+onMounted(() => {
+  if (props.socket) {
+    props.socket.on('opponent_duel_update', (data) => {
+      opponentChoice.value = data.choice;
+    });
+  }
+});
+
+onUnmounted(() => {
+  if (props.socket) {
+    props.socket.off('opponent_duel_update');
+  }
 });
 
 watch(() => props.roomData.logs, async (newLogs) => {
@@ -280,9 +343,7 @@ watch(() => props.roomData.logs, async (newLogs) => {
     });
   }
   await nextTick();
-  if (logsContainer.value) {
-    logsContainer.value.scrollTop = logsContainer.value.scrollHeight;
-  }
+  scrollToBottom();
 }, { deep: true });
 
 const getCharColor = (charId) => props.allCharacters.find(c => c.id === charId)?.color || '#3f3f46';
@@ -436,6 +497,14 @@ const submitAmbushChoice = (targetId) => {
     targetId
   });
 };
+
+const submitAbilityChoice = (abilityId) => {
+  props.socket.emit('submit_ability_choice', {
+    roomId: props.roomData.id,
+    playerId: props.playerId,
+    abilityId
+  });
+};
 </script>
 
 <style scoped>
@@ -551,6 +620,7 @@ const submitAmbushChoice = (targetId) => {
 .ambush-actions { display: grid; gap: 8px; }
 .ambush-btn { display: inline-flex; justify-content: center; align-items: center; gap: 6px; background: #3b1d1d; color: #fecaca; border: 1px solid #7f1d1d; padding: 10px 8px; border-radius: 8px; font-weight: 700; cursor: pointer; }
 .ambush-btn:hover { background: #5c2626; border-color: #ef4444; }
+.opponent-hint { color: #f59e0b; font-weight: bold; margin-top: 8px; }
 
 .game-over-overlay {
   position: absolute;

@@ -1,3 +1,5 @@
+import { applyTommyShelbyTax, applyAntonChigurhSurvival, applyJokerChaos } from './abilityMechanics.js';
+
 global.gameTimers = global.gameTimers || {};
 
 const shuffleArray = (array) => {
@@ -15,7 +17,7 @@ const DUEL_CHOICES = new Set(['partner', 'thief', 'content']);
 const MAX_FOCUS_TARGETS = 3;
 const GOLD_CARD_COUNT = 54;
 const CENTER_GOLD_TARGET = 4;
-const WIN_SCORE_THRESHOLD = 40;
+const WIN_SCORE_THRESHOLD = 100;
 const SIGNAL_LABELS = {
   wink: 'wink',
   whisper: 'whisper',
@@ -56,6 +58,7 @@ export default (io, socket, rooms) => {
     room.players.forEach((p) => {
       const scrubbedPlayers = room.players.map((other) => {
         let visualStatus = 'Thinking...';
+        if (room.phase === 'ability_selection' && other.abilitySelectionSubmitted) visualStatus = 'Ready';
         if (room.phase === 'vision_focus' && other.focusLocked) visualStatus = 'Locked';
         if (room.phase === 'voting' && other.votedTargetId) visualStatus = 'Ready';
         if (room.phase === 'duel' && other.duelChoice) visualStatus = 'Ready';
@@ -68,6 +71,8 @@ export default (io, socket, rooms) => {
           character: other.character,
           isAlive: other.isAlive,
           score: other.id === p.id ? other.score : null,
+          abilityUsed: Boolean(other.abilityUsed),
+          abilitySelectionSubmitted: Boolean(other.abilitySelectionSubmitted),
           focusLocked: Boolean(other.focusLocked),
           focusTargetsCount: other.focusTargets.length,
           votedSubmitted: Boolean(other.votedTargetId),
@@ -142,6 +147,7 @@ export default (io, socket, rooms) => {
         gameOverWinnerId: room.gameOverWinnerId || null,
         gameOverWinnerName: room.gameOverWinnerName || null,
         gameOverWinnerScore: room.gameOverWinnerScore ?? null,
+        activeAbilities: room.activeAbilities || {},
         players: scrubbedPlayers,
         logs: processedLogs
       });
@@ -213,11 +219,22 @@ export default (io, socket, rooms) => {
 
   const awardGoldToPlayer = (room, player, count, label) => {
     const cards = removeCardsFromCenterGold(room, count);
-    const value = sumGoldCards(cards);
-    player.score += value;
+    let value = sumGoldCards(cards);
+    
+    if (room.activeAbilities['walter_white']) {
+      value *= -1; // Poison gold
+      room.rawLogs.push({
+        id: generateId(),
+        fullText: `The gold was poisoned by Walter White!`,
+        logType: 'log-danger'
+      });
+    }
+
+    player.score = Math.max(0, player.score + value);
+    const actionWord = value < 0 ? 'lost' : 'claimed';
     room.rawLogs.push({
       id: generateId(),
-      fullText: `[${player.username}] claimed ${count} center gold bag(s) ${label ? `(${label}).` : '.'}`,
+      fullText: `[${player.username}] ${actionWord} ${count} ${count === 1 ? 'bag' : 'bags'} of gold ${label ? `(${label}).` : '.'}`,
       logType: 'log-system'
     });
     return value;
@@ -251,10 +268,58 @@ export default (io, socket, rooms) => {
       player.focusLocked = false;
       player.votedTargetId = null;
       player.duelChoice = null;
+      player.abilitySelectionSubmitted = false;
     });
+    room.activeAbilities = {};
+    room.roundEndSummary = [];
     clearAmbushResolution(room);
     ensureCenterGold(room);
-    advancePhase(roomId, 'vision_focus');
+    advancePhase(roomId, 'ability_selection');
+  };
+
+  const transitionToRoundEnd = (roomId) => {
+    const room = rooms[roomId];
+    if (!room) return;
+
+    // Apply Tommy Shelby tax right at the end of the round, after all gold distributions
+    applyTommyShelbyTax(room, generateId);
+
+    room.phase = 'round_end';
+    room.timer = 10;
+
+    room.rawLogs.push({
+      id: generateId(),
+      fullText: `--- Round ${room.currentRound} Results ---`,
+      logType: 'log-system'
+    });
+
+    if (room.roundEndSummary && room.roundEndSummary.length > 0) {
+      room.roundEndSummary.forEach((summary) => {
+        room.rawLogs.push({
+          id: generateId(),
+          fullText: summary,
+          logType: 'log-system'
+        });
+      });
+    }
+
+    const playedAbilities = room.players.filter((p) => room.activeAbilities[p.character]);
+    if (playedAbilities.length > 0) {
+      const names = playedAbilities.map((p) => `[${p.username}] (${p.character})`).join(', ');
+      room.rawLogs.push({
+        id: generateId(),
+        fullText: `Abilities used this round: ${names}`,
+        logType: 'log-warning'
+      });
+    } else {
+      room.rawLogs.push({
+        id: generateId(),
+        fullText: `No abilities were used this round.`,
+        logType: 'log-warning'
+      });
+    }
+
+    broadcastState(roomId);
   };
 
   const resetRoomToLobby = (roomId) => {
@@ -283,18 +348,33 @@ export default (io, socket, rooms) => {
       player.votedTargetId = null;
       player.duelChoice = null;
       player.character = null;
+      player.abilityUsed = false;
+      player.abilitySelectionSubmitted = false;
     });
+    room.activeAbilities = {};
+    room.roundEndSummary = [];
 
     broadcastState(roomId);
   };
 
   const settleCenterGoldForDuel = (room, player, count, label) => {
     const awardedCards = removeCardsFromCenterGold(room, count);
-    const awardedValue = sumGoldCards(awardedCards);
-    player.score += awardedValue;
+    let awardedValue = sumGoldCards(awardedCards);
+
+    if (room.activeAbilities['walter_white']) {
+      awardedValue *= -1;
+      room.rawLogs.push({
+        id: generateId(),
+        fullText: `The gold was poisoned by Walter White!`,
+        logType: 'log-danger'
+      });
+    }
+
+    player.score = Math.max(0, player.score + awardedValue);
+    const actionWord = awardedValue < 0 ? 'lost' : 'received';
     room.rawLogs.push({
       id: generateId(),
-      fullText: `[${player.username}] received ${count} center gold bag(s) ${label ? `(${label}).` : '.'}`,
+      fullText: `[${player.username}] ${actionWord} ${count} ${count === 1 ? 'bag' : 'bags'} of gold ${label ? `(${label}).` : '.'}`,
       logType: 'log-system'
     });
     return awardedValue;
@@ -394,12 +474,9 @@ export default (io, socket, rooms) => {
         logType: 'log-system'
       });
       awardGoldToPlayer(room, winner, CENTER_GOLD_TARGET, 'survival');
-      const gameWinner = checkForWinner(room);
-      if (gameWinner) {
-        endGame(roomId, gameWinner, `${gameWinner.username} reached more than ${WIN_SCORE_THRESHOLD} gold and won the game.`);
-        return;
-      }
-      startNewRound(roomId);
+
+      room.roundEndSummary.push(`[${winner.username}] won ${CENTER_GOLD_TARGET} bags of gold because they were the last survivor.`);
+      transitionToRoundEnd(roomId);
       return;
     }
 
@@ -408,7 +485,8 @@ export default (io, socket, rooms) => {
       fullText: 'No players survived the round. The center gold bags remain for the next round.',
       logType: 'log-system'
     });
-    startNewRound(roomId);
+    room.roundEndSummary.push('No players survived the round. The center gold bags remain.');
+    transitionToRoundEnd(roomId);
   };
 
   const advancePhase = (roomId, nextPhase) => {
@@ -420,7 +498,12 @@ export default (io, socket, rooms) => {
       clearAmbushResolution(room);
     }
     
-    if (nextPhase === 'vision_focus') {
+    if (nextPhase === 'ability_selection') {
+      room.timer = 10;
+      room.rawLogs.push({ id: generateId(), fullText: 'Ability selection phase. Choose to use your ability or skip.', logType: 'log-system' });
+    } else if (nextPhase === 'round_end') {
+      room.timer = 10;
+    } else if (nextPhase === 'vision_focus') {
       room.timer = 25;
       room.players.forEach(p => {
         p.focusTargets = [];
@@ -458,12 +541,21 @@ export default (io, socket, rooms) => {
         room.timer--;
         broadcastState(roomId);
       } else {
-        if (room.phase === 'vision_focus') advancePhase(roomId, 'signal_phase');
+        if (room.phase === 'ability_selection') advancePhase(roomId, 'vision_focus');
+        else if (room.phase === 'vision_focus') advancePhase(roomId, 'signal_phase');
         else if (room.phase === 'signal_phase') advancePhase(roomId, 'discussion');
         else if (room.phase === 'discussion') advancePhase(roomId, 'voting');
         else if (room.phase === 'voting') processVotingResults(roomId);
         else if (room.phase === 'duel') processDuelResults(roomId);
         else if (room.phase === 'ambush_resolution') resolveAmbushChoice(roomId, null, true);
+        else if (room.phase === 'round_end') {
+          const gameWinner = checkForWinner(room);
+          if (gameWinner) {
+            endGame(roomId, gameWinner, `${gameWinner.username} won the game.`);
+          } else {
+            startNewRound(roomId);
+          }
+        }
         else if (room.phase === 'game_over') {
           clearInterval(global.gameTimers[roomId]);
           delete global.gameTimers[roomId];
@@ -485,7 +577,10 @@ export default (io, socket, rooms) => {
       if (!p.votedTargetId) {
         markDead(room, p, `[${p.username}] was eliminated due to AFK (did not vote).`);
       } else if (p.votedTargetId !== p.id) {
-        if (voteCounts[p.votedTargetId] !== undefined) voteCounts[p.votedTargetId]++;
+        if (voteCounts[p.votedTargetId] !== undefined) {
+          const voteWeight = (room.activeAbilities['john_wick'] && p.character === 'john_wick') ? 2 : 1;
+          voteCounts[p.votedTargetId] += voteWeight;
+        }
       }
     });
 
@@ -541,6 +636,11 @@ export default (io, socket, rooms) => {
           }
         } else {
           markDead(room, victim, `[${victim.username}] was eliminated by top vote (${maxVotes} votes).`);
+          
+          if (room.activeAbilities['anton_chigurh'] && victim.character === 'anton_chigurh') {
+             const voters = livingPlayers.filter(p => p.votedTargetId === victim.id && p.id !== victim.id);
+             applyAntonChigurhSurvival(room, victim, voters, markDead, generateId);
+          }
         }
       });
 
@@ -572,7 +672,8 @@ export default (io, socket, rooms) => {
         fullText: 'Both duelists were eliminated due to AFK. The center gold bags remain for the next round.',
         logType: 'log-system'
       });
-      startNewRound(roomId);
+      room.roundEndSummary.push('Both duelists were eliminated due to AFK. The center gold bags remain.');
+      transitionToRoundEnd(roomId);
       return;
     }
 
@@ -584,12 +685,8 @@ export default (io, socket, rooms) => {
         logType: 'log-system'
       });
       settleCenterGoldForDuel(room, loneSurvivor, CENTER_GOLD_TARGET, 'survival');
-      const gameWinner = checkForWinner(room);
-      if (gameWinner) {
-        endGame(roomId, gameWinner, `${gameWinner.username} reached more than ${WIN_SCORE_THRESHOLD} gold and won the game.`);
-        return;
-      }
-      startNewRound(roomId);
+      room.roundEndSummary.push(`[${loneSurvivor.username}] won ${CENTER_GOLD_TARGET} bags of gold because they were the lone survivor.`);
+      transitionToRoundEnd(roomId);
       return;
     }
 
@@ -609,7 +706,8 @@ export default (io, socket, rooms) => {
         fullText: 'Both duelists chose Thief. The center gold bags remain for the next round.',
         logType: 'log-system'
       });
-      startNewRound(roomId);
+      room.roundEndSummary.push('Both duelists chose Thief. The center gold bags remain.');
+      transitionToRoundEnd(roomId);
       return;
     }
 
@@ -630,13 +728,9 @@ export default (io, socket, rooms) => {
     settleCenterGoldForDuel(room, a, aPayout, `duel ${aChoice} vs ${bChoice}`);
     settleCenterGoldForDuel(room, b, bPayout, `duel ${bChoice} vs ${aChoice}`);
 
-    const gameWinner = checkForWinner(room);
-    if (gameWinner) {
-      endGame(roomId, gameWinner, `${gameWinner.username} reached more than ${WIN_SCORE_THRESHOLD} gold and won the game.`);
-      return;
-    }
-
-    startNewRound(roomId);
+    room.roundEndSummary.push(`[${a.username}] won ${aPayout} bags of gold (played ${aChoice} in the duel).`);
+    room.roundEndSummary.push(`[${b.username}] won ${bPayout} bags of gold (played ${bChoice} in the duel).`);
+    transitionToRoundEnd(roomId);
   };
 
   socket.on('start_game', ({ roomId }) => {
@@ -650,13 +744,17 @@ export default (io, socket, rooms) => {
       p.focusLocked = false;
       p.votedTargetId = null;
       p.duelChoice = null;
+      p.abilityUsed = false;
+      p.abilitySelectionSubmitted = false;
     });
 
     room.status = 'playing';
-    room.phase = 'vision_focus';
-    room.timer = 25;
+    room.phase = 'ability_selection';
+    room.timer = 10;
     room.lastVoters = [];
     room.centerGold = [];
+    room.activeAbilities = {};
+    room.roundEndSummary = [];
     room.goldDeck = createGoldDeck();
     clearAmbushResolution(room);
     room.gameOverMessage = null;
@@ -664,7 +762,7 @@ export default (io, socket, rooms) => {
     room.gameOverWinnerName = null;
     room.gameOverWinnerScore = null;
     ensureCenterGold(room);
-    room.rawLogs = [{ id: generateId(), fullText: 'The game of Tabani has started. Lock your vision focus targets.', logType: 'log-system' }];
+    room.rawLogs = [{ id: generateId(), fullText: 'The game of Tabani Plus has started. Ability Selection Phase.', logType: 'log-system' }];
 
     runTicker(roomId);
     broadcastState(roomId);
@@ -675,6 +773,14 @@ export default (io, socket, rooms) => {
     if (!room || room.phase !== 'vision_focus') return;
     const player = room.players.find(p => p.id === playerId);
     if (!player || !player.isAlive) return;
+
+    if (room.activeAbilities['hannibal'] && player.character === 'hannibal') {
+      // Hannibal sees everyone
+      player.focusTargets = room.players.filter(p => p.id !== playerId).map(p => p.id);
+      player.focusLocked = true;
+      broadcastState(roomId);
+      return;
+    }
 
     const focusPool = new Set(room.players.filter((p) => p.id !== playerId).map((p) => p.id));
     const validTargets = uniqueIds(Array.isArray(targets) ? targets : []).filter((id) => focusPool.has(id));
@@ -691,17 +797,20 @@ export default (io, socket, rooms) => {
     if (!SIGNAL_TYPES.has(type)) return;
 
     const actor = room.players.find(p => p.id === playerId);
-    const target = room.players.find(p => p.id === targetId);
-    if (!actor || !target || !actor.isAlive || !target.isAlive || actor.id === target.id) return;
+    if (!actor || !actor.isAlive) return;
+    
+    const { targetId: finalTargetId, signalType: finalType, pointTargetId: finalPointTarget } = applyJokerChaos(room, actor.id, targetId, type, pointTargetId);
+    
+    const target = room.players.find(p => p.id === finalTargetId);
+    if (!target || !target.isAlive || actor.id === target.id) return;
 
     let hiddenData = null;
-    if (type === 'whisper') {
+    if (finalType === 'whisper') {
       const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 120) : '';
-      if (!cleanMessage) return;
-      hiddenData = `"${cleanMessage}"`;
-    } else if (type === 'point') {
-      if (!pointTargetId) return;
-      const pTarget = room.players.find(p => p.id === pointTargetId);
+      hiddenData = `"${cleanMessage || '...'}"`;
+    } else if (finalType === 'point') {
+      if (!finalPointTarget) return;
+      const pTarget = room.players.find(p => p.id === finalPointTarget);
       if (!pTarget || !pTarget.isAlive || pTarget.id === actor.id || pTarget.id === target.id) return;
       hiddenData = `Pointed at: [${pTarget.username}]`;
     }
@@ -714,9 +823,12 @@ export default (io, socket, rooms) => {
       toId: target.id,
       actorName: actor.username,
       targetName: target.username,
-      signalType: type,
+      signalType: finalType,
       hiddenData: hiddenData
     });
+    
+    // Hannibal intercept happens via broadcast logic automatically if he focuses on everyone!
+    // We already set his focusTargets to everyone in submit_focus.
 
     broadcastState(roomId);
   });
@@ -743,6 +855,15 @@ export default (io, socket, rooms) => {
     if (!player || !player.isAlive) return;
 
     player.duelChoice = choice;
+    
+    // Professor real-time sync
+    if (room.activeAbilities['professor']) {
+      const opponent = room.players.find(p => p.isAlive && p.id !== playerId);
+      if (opponent && opponent.character === 'professor') {
+        io.to(opponent.socketId).emit('opponent_duel_update', { choice });
+      }
+    }
+
     broadcastState(roomId);
   });
 
@@ -755,6 +876,49 @@ export default (io, socket, rooms) => {
     const candidateIds = room.pendingAmbush.candidateIds || [];
     if (!victim || !victim.isAlive || !candidateIds.includes(targetId)) return;
 
+    // Jigsaw check
+    if (room.activeAbilities['jigsaw']) {
+      room.rawLogs.push({
+        id: generateId(),
+        fullText: `[${victim.username}] fell into Jigsaw's Trap! Ambush turns into suicide.`,
+        logType: 'log-danger'
+      });
+      markDead(room, victim, `[${victim.username}] committed suicide by playing an Ambush.`);
+      clearAmbushResolution(room);
+      startNextAmbushResolution(roomId);
+      broadcastState(roomId);
+      return;
+    }
+
     resolveAmbushChoice(roomId, targetId, false);
+  });
+
+  socket.on('submit_ability_choice', ({ roomId, playerId, abilityId }) => {
+    const room = rooms[roomId];
+    if (!room || room.phase !== 'ability_selection') return;
+    
+    const player = room.players.find(p => p.id === playerId);
+    if (!player || !player.isAlive) return;
+
+    if (abilityId) {
+      if (player.abilityUsed) {
+        socket.emit('error_message', 'You have already used your ability this game.');
+        return;
+      }
+      player.abilityUsed = true;
+      room.activeAbilities[player.character] = true;
+    }
+
+    player.abilitySelectionSubmitted = true;
+    
+    // Check if everyone has submitted
+    const livingPlayers = room.players.filter(p => p.isAlive);
+    const allSubmitted = livingPlayers.every(p => p.abilitySelectionSubmitted);
+    
+    if (allSubmitted) {
+      room.timer = 0;
+    }
+
+    broadcastState(roomId);
   });
 };
